@@ -427,7 +427,7 @@ async function main() {
   // retry: 2 pierwsze capture zawodzą, 3. ma odpuścić miniaturę
   await evalJs(`(() => { window.__thumbWins = []; window.__captures = []; window.__thumbRemoved = []; window.__captureFail = 2; document.querySelector('.tile .gen-thumb').click(); return true; })()`);
   await new Promise(r => setTimeout(r, 9000));
-  check('todo: retry capture — 3. próba daje thumb', await evalJs(`(() => { const t = state.groups.flatMap(g => g.tiles).find(t => t.thumb && t.thumb.startsWith('data:image/jpeg;base64,THUMB')); return t && !t.thumbError && (window.__captures || []).length === 1; })()`) === true);
+  check('todo: retry capture — 3. próba daje thumb', await evalJs(`(() => { const t = state.groups.flatMap(g => g.tiles).find(t => t.thumb && t.thumb.startsWith('data:image/jpeg;base64,/9j/')); return t && !t.thumbError && (window.__captures || []).length === 1; })()`) === true);
   // permanent fail: capture pada 3x → thumbError, brak thumb, licznik spójny
   await evalJs(`(() => { window.__thumbWins = []; window.__captures = []; window.__thumbRemoved = []; window.__captureFail = 99; const t0 = state.groups[0].tiles[0]; t0.thumb = null; render(); document.querySelector('.tile .gen-thumb').click(); return true; })()`);
   await new Promise(r => setTimeout(r, 9500));
@@ -435,8 +435,24 @@ async function main() {
   check('todo: licznik errors = tylko kafelki bez thumb', await evalJs(`(() => { const miss = state.groups.flatMap(g => g.tiles).filter(t => t.thumbError && !t.thumb).length; const s = document.querySelector('#thumb-stats').textContent; const m = s.match(/Thumbnails: (\\d+)\\/(\\d+).*\\(errors: (\\d+)\\)/); return m && +m[3] === miss && +m[1] + +m[3] <= +m[2]; })()`) === true);
   // grupa z flagą błędu: thumb-group click musi ponowić także oznaczone kafelki
   await evalJs(`(() => { window.__captureFail = 0; window.__thumbWins = []; window.__captures = []; const t0 = state.groups[0].tiles[0]; t0.thumbError = true; t0.thumb = null; render(); document.querySelector('.group .thumb-group').click(); return true; })()`);
-  await new Promise(r => setTimeout(r, 8500)); // grupa ~3 kafelki, współbieżność 2
+  await new Promise(r => setTimeout(r, 8500)); // grupa ~3 kafelki, od 0.4.3 serialnie
   check('todo: thumb-group ponawia kafelki z flagą błędu', await evalJs(`(() => { const t = state.groups[0].tiles[0]; return t.thumb && t.thumbError === false; })()`) === true);
+  // --- 0.4.3: walidacja pustych zrzutów + serializacja focused popupów ---
+  check('0.4.3: THUMB_CONCURRENCY=1 (focused popup serialnie)', await evalJs(`THUMB_CONCURRENCY`) === 1);
+  check('0.4.3: walidator blank — jednolity obraz odrzucony', await evalJs(`(() => { const c = document.createElement('canvas'); c.width = 64; c.height = 40; const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, 64, 40); return isBlankThumb(c.toDataURL('image/jpeg', 0.75)); })()`) === true);
+  check('0.4.3: walidator blank — realny zrzut przechodzi', await evalJs(`isBlankThumb(window.__okShot)`) === false);
+  // 0.4.3: deterministycznie — drenuj kolejkę po testach grupy, potem własny kafelek po title
+  await evalJs(`(() => { window.__captureFail = 0; window.__captureBlank = 0; thumbQueue.length = 0; return true; })()`);
+  await new Promise(r => setTimeout(r, 9000)); // dokończ in-flight makeThumb z poprzedniego testu
+  await evalJs(`(() => { window.__captureBlank = 99; window.__thumbWins = []; window.__captures = []; window.__thumbRemoved = []; const t0 = state.groups[0].tiles[0]; t0.thumb = null; t0.thumbError = false; render(); const el = [...document.querySelectorAll('.tile')].find(e => (e.querySelector('.tile-cap')||{}).textContent && e.querySelector('.tile-cap').textContent.trim() === t0.title); el.querySelector('.gen-thumb').click(); return true; })()`);
+  await new Promise(r => setTimeout(r, 9500));
+  check('0.4.3: pusty zrzut x3 → thumbError, thumb niezapisany', await evalJs(`(() => { const t = state.groups[0].tiles[0]; return !t.thumb && t.thumbError === true && (window.__captures || []).filter(c => c.blank).length === 3; })()`) === true);
+  // pusty zrzut tylko raz → retry ratuje miniaturę
+  await evalJs(`(() => { window.__captureBlank = 1; window.__captures = []; const t0 = state.groups[0].tiles[0]; t0.thumb = null; t0.thumbError = false; render(); const el = [...document.querySelectorAll('.tile')].find(e => (e.querySelector('.tile-cap')||{textContent:''}).textContent && e.querySelector('.tile-cap').textContent.trim() === t0.title); el.querySelector('.gen-thumb').click(); return true; })()`);
+  await new Promise(r => setTimeout(r, 6000));
+  check('0.4.3: pusty zrzut raz → retry ratuje miniaturę', await evalJs(`(() => { const t = state.groups[0].tiles[0]; return t.thumb && t.thumb.startsWith('data:image/jpeg;base64,/9j/') && t.thumbError === false && (window.__captures || []).length >= 2; })()`) === true);
+  // sprzątnij hooki 0.4.3, żeby nie truły kolejnych testów (auto-thumb)
+  await evalJs(`(() => { window.__captureBlank = 0; window.__captureFail = 0; return true; })()`);
   // --- pkt 44-48: menu ustawień + export ---
   check('pkt44: theme na górze menu', await evalJs(`(() => { const m = [...document.querySelectorAll('#settings-menu > button')]; return m[0].dataset.act === 'theme' && m[0].id === 'theme-label'; })()`) === true);
   check('pkt45: Group tabs drugie od góry', await evalJs(`(() => { const m = [...document.querySelectorAll('#settings-menu > button')]; return m[1].dataset.act === 'view'; })()`) === true);

@@ -77,7 +77,10 @@ async function saveViewMode() {
 const thumbQueue = []; // [{tile, groupId}]
 let thumbActive = 0;
 let thumbWinSeq = 0; // kaskada pozycji popupów
-const THUMB_CONCURRENCY = 2;
+// 0.4.3: serializacja — focused popup (Fix 1) musi być jedyny w locie; przy 2 równoległych
+// drugi chrome.windows.create({focused:true}) zabiera fokus pierwszemu, ten przestaje być
+// malowany i captureVisibleTab zawodzi. Kolejka leci sekwencyjnie.
+const THUMB_CONCURRENCY = 1;
 
 function enqueueThumbs(tiles, groupId) {
   for (const t of tiles) {
@@ -105,12 +108,43 @@ function findTile(id) {
   return null;
 }
 
+// 0.4.3: detekcja „pustego" zrzutu — próbka 64x40, odchylenie standardowe luminancji
+// + liczba wyraźnych kolorów (kwantyzacja >>4 wobec szumu jpeg). Niedekodowalny dataUrl
+// = pusty (fail-safe). Realny zrzut strony ma tekst/grafikę => std >> 2.
+function isBlankThumb(dataUrl) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const cv = document.createElement('canvas');
+        cv.width = 64; cv.height = 40;
+        const cx = cv.getContext('2d', { willReadFrequently: true });
+        cx.drawImage(img, 0, 0, 64, 40);
+        const d = cx.getImageData(0, 0, 64, 40).data;
+        const px = d.length / 4;
+        let sum = 0, sumSq = 0;
+        const colors = new Set();
+        for (let i = 0; i < d.length; i += 4) {
+          const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+          sum += lum; sumSq += lum * lum;
+          colors.add(((d[i] >> 4) << 8) | ((d[i + 1] >> 4) << 4) | (d[i + 2] >> 4));
+        }
+        const mean = sum / px;
+        const std = Math.sqrt(Math.max(0, sumSq / px - mean * mean));
+        resolve(std < 2 && colors.size <= 2);
+      } catch (e) { resolve(true); }
+    };
+    img.onerror = () => resolve(true);
+    img.src = dataUrl;
+  });
+}
+
 async function makeThumb(tile, groupId) {
   if (!/^https?:/.test(tile.url)) throw new Error('not http(s)');
   // pkt 49: popup w lewym górnym rogu 1280x800. Chrome maluje tylko okna w obszarze ekranu,
-  // captureVisibleTab wymaga wymalowanego okna. focused:false = nie kradnie fokusu.
-  // kaskada: kolejne popupy przesuwane skośnie, żeby równoległe okna (THUMB_CONCURRENCY=2)
-  // nie nachodziły na siebie w tym samym punkcie (0,0) — zakryte okno = fail capture.
+  // captureVisibleTab wymaga wymalowanego okna.
+  // focused:true (Fix 1): tylko sfokusowane okno jest wiarygodnie malowane — koszt: capture
+  // kradnie fokus, dlatego THUMB_CONCURRENCY=1; kaskada pozycji zostaje na wypadek >1 w locie.
   const n = thumbWinSeq++;
   const win = await chrome.windows.create({
     url: tile.url,
@@ -133,11 +167,15 @@ async function makeThumb(tile, groupId) {
     for (let attempt = 0; attempt < delays.length; attempt++) {
       await sleep(delays[attempt]); // time na JS/render strony
       try {
-        dataUrl = await chrome.tabs.captureVisibleTab(win.id, { format: 'jpeg', quality: 75 });
+        const shot = await chrome.tabs.captureVisibleTab(win.id, { format: 'jpeg', quality: 75 });
+        // 0.4.3: jednolity („pusty") zrzut = strona wciąż nierenderowana / cookie-wall —
+        // nie zapisuj śmiecia: potraktuj jak nieudaną próbę i ponów z dłuższym opóźnieniem.
+        if (await isBlankThumb(shot)) throw new Error('blank capture');
+        dataUrl = shot;
         break;
       } catch (e) {
         if (attempt === delays.length - 1) {
-          // pkt 36: brak uprawnień hosta lub okno wciąż niewymalowane — nie zapętlać kolejki
+          // pkt 36: brak uprawnień hosta, okno niewymalowane albo sam zrzut pusty po 3 próbach
           tile.thumbError = true;
           await save();
           render(); // todo: odśwież licznik (errors) po flagowaniu błędu

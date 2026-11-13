@@ -73,8 +73,31 @@
         async captureVisibleTab(winId, opts) { // pkt 26: pod chrome.tabs jak w prawdziwym API
           // testowy fail injection: window.__captureFail = N → pierwsze N wywołań rzuca
           if (window.__captureFail > 0) { window.__captureFail--; throw new Error('mock capture fail'); }
+          // 0.4.3: window.__captureBlank = N → kolejne N zrzutów to jednolity biały obraz
+          // (walidator isBlankThumb w app.js dekoduje dataUrl na poważnie, więc mock musi
+          // zwracać prawdziwe pliki jpeg z canvasu, nie atrapę 'THUMB'+winId)
+          const mkShot = (blank) => {
+            const c = document.createElement('canvas');
+            c.width = 320; c.height = 200;
+            const x = c.getContext('2d');
+            x.fillStyle = blank ? '#ffffff' : '#2a5faf';
+            x.fillRect(0, 0, 320, 200);
+            if (!blank) {
+              x.fillStyle = '#f2f2f2'; x.fillRect(20, 140, 180, 30);
+              x.fillStyle = '#111'; x.font = 'bold 20px sans-serif'; x.fillText('THUMB', 26, 162);
+              x.fillStyle = '#e8b23a'; x.beginPath(); x.arc(255, 60, 36, 0, 7); x.fill();
+            }
+            return c.toDataURL('image/jpeg', 0.75);
+          };
+          if (window.__captureBlank > 0) {
+            window.__captureBlank--;
+            if (!window.__blankShot) window.__blankShot = mkShot(true);
+            window.__captures.push({ winId, opts, blank: true });
+            return window.__blankShot;
+          }
+          if (!window.__okShot) window.__okShot = mkShot(false);
           window.__captures.push({ winId, opts });
-          return 'data:image/jpeg;base64,THUMB' + winId;
+          return window.__okShot;
         },
       },
     },
