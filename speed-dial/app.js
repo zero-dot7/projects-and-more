@@ -76,6 +76,7 @@ async function saveViewMode() {
 
 const thumbQueue = []; // [{tile, groupId}]
 let thumbActive = 0;
+let thumbWinSeq = 0; // kaskada pozycji popupów
 const THUMB_CONCURRENCY = 2;
 
 function enqueueThumbs(tiles, groupId) {
@@ -106,14 +107,16 @@ function findTile(id) {
 
 async function makeThumb(tile, groupId) {
   if (!/^https?:/.test(tile.url)) throw new Error('not http(s)');
-  // pkt 49: przywrócony mechanizm z pkt 36 (ostatni potwierdzenie działający u usera):
-  // popup w lewym górnym rogu 1280x800. Chrome maluje tylko okna w obszarze ekranu,
+  // pkt 49: popup w lewym górnym rogu 1280x800. Chrome maluje tylko okna w obszarze ekranu,
   // captureVisibleTab wymaga wymalowanego okna. focused:false = nie kradnie fokusu.
+  // kaskada: kolejne popupy przesuwane skośnie, żeby równoległe okna (THUMB_CONCURRENCY=2)
+  // nie nachodziły na siebie w tym samym punkcie (0,0) — zakryte okno = fail capture.
+  const n = thumbWinSeq++;
   const win = await chrome.windows.create({
     url: tile.url,
     type: 'popup',
-    left: 0,
-    top: 0,
+    left: 48 * (n % 8),
+    top: 40 * (n % 5),
     width: 1280,
     height: 800,
     focused: true, // Fix 1: focused window for reliable captureVisibleTab
@@ -123,15 +126,24 @@ async function makeThumb(tile, groupId) {
   try {
     await chrome.tabs.update(tab.id, { active: true }); // captureVisibleTab łapie aktywne
     await waitTabsComplete(tab.id, 20000); // onload z limitem 20 s
-    await sleep(1200); // time na JS/render strony
+    // pkt retry (todo): captureVisibleTab potrafi zawieść, gdy okno nie jest jeszcze
+    // wymalowane — 3 próby z narastającym opóźnieniem zamiast trwałej flagi błędu.
     let dataUrl;
-    try {
-      dataUrl = await chrome.tabs.captureVisibleTab(win.id, { format: 'jpeg', quality: 75 });
-    } catch (e) {
-      // pkt 36: brak uprawnień hosta lub okno wciąż niewymalowane — nie zapętlać kolejki
-      tile.thumbError = true;
-      await save();
-      return;
+    const delays = [1200, 2500, 4000];
+    for (let attempt = 0; attempt < delays.length; attempt++) {
+      await sleep(delays[attempt]); // time na JS/render strony
+      try {
+        dataUrl = await chrome.tabs.captureVisibleTab(win.id, { format: 'jpeg', quality: 75 });
+        break;
+      } catch (e) {
+        if (attempt === delays.length - 1) {
+          // pkt 36: brak uprawnień hosta lub okno wciąż niewymalowane — nie zapętlać kolejki
+          tile.thumbError = true;
+          await save();
+          render(); // todo: odśwież licznik (errors) po flagowaniu błędu
+          return;
+        }
+      }
     }
     tile.thumb = dataUrl;
     tile.thumbError = false;
@@ -205,7 +217,9 @@ function render() {
   // pkt 36: licznik miniatur w prawym dolnym rogu
   const tAll = state.groups.reduce((n, g) => n + g.tiles.length, 0);
   const tThumb = state.groups.reduce((n, g) => n + g.tiles.filter(t => t.thumb).length, 0);
-  const tErr = state.groups.reduce((n, g) => n + g.tiles.filter(t => t.thumbError).length, 0);
+  // todo: errors = kafelki BEZ miniatury, którym ostatni capture nie wyszedł
+  // (flaga na kafelku ze starym thumbem po nieudanym odświeżeniu nie nabija licznika)
+  const tErr = state.groups.reduce((n, g) => n + g.tiles.filter(t => t.thumbError && !t.thumb).length, 0);
   const span = $('#thumb-stats');
   const qLen = thumbQueue.length, qAct = thumbActive;
   let txt = `Thumbnails: ${tThumb}/${tAll}`;
@@ -350,7 +364,11 @@ function renderGroup(g) {
   h2.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); h2.blur(); } };
 
   el.querySelector('.add-tile').onclick = () => openTileDialog(null, g.id);
-  el.querySelector('.thumb-group').onclick = () => enqueueThumbs(g.tiles, g.id); // pkt 26
+  el.querySelector('.thumb-group').onclick = () => {
+    // todo: reset flag błędów — odświeżenie grupy ponawia także kafelki oznaczone jako błędne
+    for (const t of g.tiles) t.thumbError = false;
+    enqueueThumbs(g.tiles, g.id);
+  }; // pkt 26
   el.querySelector('.edit-group').onclick = () => openGroupDialog(g);
   el.querySelector('.del-group').onclick = () => removeGroup(g.id);
 
@@ -414,6 +432,11 @@ function renderTile(t, g) {
   capFav.onload = () => { capFav.classList.remove('cap-off'); };
   capFav.onerror = () => { capFav.classList.add('cap-off'); };
 
+  a.querySelector('.gen-thumb').onclick = (e) => {
+    e.preventDefault(); e.stopPropagation();
+    t.thumbError = false; // po błędzie capture pozwól ponowić (enqueueThumbs pomija błędne)
+    enqueueThumbs([t], g.id);
+  };
   a.querySelector('.edit-tile').onclick = (e) => { e.preventDefault(); e.stopPropagation(); openTileDialog(t, g.id); };
   a.querySelector('.del-tile').onclick = (e) => {
     e.preventDefault(); e.stopPropagation();
@@ -421,13 +444,25 @@ function renderTile(t, g) {
     save(); render();
   };
 
-  // drag: move tile
+  // drag: move tile — todo fix: draggable dopiero po przytrzymaniu (300 ms).
+  // Wcześniej kafelek był draggable zawsze, więc lekki ruch myszy przy kliknięciu odpalał
+  // dragstart, a upuszczenie na tło grupy przenosiło kafelek na koniec listy ("przeskakiwanie").
+  let holdTimer = null;
+  const disarmDrag = () => { clearTimeout(holdTimer); a.draggable = false; a.classList.remove('drag-armed'); };
+  a.addEventListener('pointerdown', () => {
+    disarmDrag();
+    holdTimer = setTimeout(() => { a.draggable = true; a.classList.add('drag-armed'); }, 300);
+  });
+  a.addEventListener('pointerup', disarmDrag);
+  a.addEventListener('pointerleave', disarmDrag);
+  a.addEventListener('pointercancel', disarmDrag);
+
   a.addEventListener('dragstart', (e) => {
     e.dataTransfer.setData('application/x-dial', JSON.stringify({ tileId: t.id, fromGroup: g.id }));
     e.dataTransfer.effectAllowed = 'move';
     a.classList.add('dragging');
   });
-  a.addEventListener('dragend', () => a.classList.remove('dragging'));
+  a.addEventListener('dragend', () => { a.classList.remove('dragging'); disarmDrag(); });
 
   // drop before this tile
   a.addEventListener('dragover', (e) => {
@@ -597,6 +632,15 @@ async function dbxDisconnect() {
   $('#dbx-status').textContent = 'Disconnected';
 }
 
+// todo fix: czyści tylko martwe tokeny (bez resetu historii lastPush/lastDaily),
+// wywoływane gdy refresh token przestaje działać
+async function dbxClearTokens() {
+  dbxState.accessToken = ''; dbxState.refreshToken = ''; dbxState.expiresAt = 0;
+  await chrome.storage.local.set({ dbxAccess: '', dbxRefresh: '', dbxExpires: 0 });
+  dbxUpdateUi();
+  dbxLastSyncUi();
+}
+
 function b64url(bytes) {
   let s = '';
   for (const c of new Uint8Array(bytes)) s += String.fromCharCode(c);
@@ -713,7 +757,15 @@ async function dbxValidToken() {
         dbxState.refreshPromise = null;
       });
     }
-    try { return await dbxState.refreshPromise; } catch { return null; }
+    try { return await dbxState.refreshPromise; }
+    catch {
+      // refresh nie wyszedł (najpewniej token unieważniony, np. przy instalacji z nowego
+      // folderu → inny chrome.runtime.id → storage.local wyczyszczone). Czyścimy martwe
+      // tokeny, żeby UI pokazało "Not connected" i przycisk Connect, zamiast wisieć
+      // na "Connected" i po cichu nie robić backupów.
+      dbxClearTokens();
+      return null;
+    }
   }
   return dbxState.accessToken;
 }
@@ -874,9 +926,25 @@ function dbxUpdateUi() {
 
 function dbxLastSyncUi() {
   const el = $('#dbx-last-sync');
+  // todo fix: jawne ostrzeżenie, gdy backup nie działa — wcześniej tryb cichy połykał problem
+  let warn = '';
+  if (dbxState.auto && !dbxState.accessToken) {
+    warn = '⚠ Auto backup is ON but Dropbox is not connected — click Connect';
+  } else if (dbxState.auto && dbxState.lastPush && Date.now() - dbxState.lastPush > 48 * 3600 * 1000) {
+    const days = Math.floor((Date.now() - dbxState.lastPush) / 86400000);
+    warn = '⚠ Last backup ' + days + ' day(s) ago — check Dropbox connection';
+  }
+  const dot = $('#backup-warn');
+  if (dot) {
+    dot.hidden = !warn;
+    if (warn) dot.title = warn;
+  }
   if (!el) return;
   if (dbxState.lastPush) {
-    el.textContent = 'Last sync: ' + new Date(dbxState.lastPush).toLocaleString();
+    el.textContent = 'Last sync: ' + new Date(dbxState.lastPush).toLocaleString() + (warn ? '  ' + warn : '');
+    el.style.display = '';
+  } else if (warn) {
+    el.textContent = warn;
     el.style.display = '';
   } else {
     el.style.display = 'none';
@@ -1064,6 +1132,7 @@ async function init() {
   await load();
   await dbxLoadSettings();
   dbxDailyTick(); // sd2: kopia raz dziennie po starcie przeglądarki
+  dbxLastSyncUi(); // todo fix: pokaż od razu kropkę/ostrzeżenie, jeśli backup nie działa
   applyViewMode();
   syncViewMenu();
   await handleQuickAddHash(); // Ctrl+Q: otwórz "Add tile" z prefill po załadowaniu

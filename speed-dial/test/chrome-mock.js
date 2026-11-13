@@ -71,6 +71,8 @@
         async update(id, o) { setTimeout(() => chrome.tabs.onUpdated.fire(id, { status: 'complete' }), 10); return { id }; },
         __captures: window.__captures = [],
         async captureVisibleTab(winId, opts) { // pkt 26: pod chrome.tabs jak w prawdziwym API
+          // testowy fail injection: window.__captureFail = N → pierwsze N wywołań rzuca
+          if (window.__captureFail > 0) { window.__captureFail--; throw new Error('mock capture fail'); }
           window.__captures.push({ winId, opts });
           return 'data:image/jpeg;base64,THUMB' + winId;
         },

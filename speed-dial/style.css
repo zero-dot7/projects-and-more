@@ -276,6 +276,25 @@ dialog input:focus, dialog select:focus { outline: none; border-color: var(--acc
 
 .tile.dragging { opacity: .4; }
 
+/* tile drag: uzbrojony dopiero po przytrzymaniu 300 ms (todo fix) */
+.tile.drag-armed {
+  cursor: grabbing;
+  outline: 2px dashed var(--accent);
+  outline-offset: -2px;
+}
+
+/* backup health: kropka na zębatce gdy auto-backup nie działa (todo fix) */
+.warn-dot {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #f0a500;
+  border: 1.5px solid var(--panel);
+}
+
 .hint { color: var(--muted); font-size: 12.5px; margin: 6px 0; word-break: break-word; }
 .dbx-conn { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
 .dbx-conn #dbx-conn-state { font-size: 13px; color: var(--muted); }
