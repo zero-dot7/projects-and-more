@@ -399,7 +399,7 @@ function renderGroup(g) {
     if (v) { g.name = v; save(); }
     render();
   };
-  h2.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); h2.blur(); } };
+  h2.onkeydown = (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); h2.blur(); } };
 
   el.querySelector('.add-tile').onclick = () => openTileDialog(null, g.id);
   el.querySelector('.thumb-group').onclick = () => {
@@ -570,7 +570,6 @@ function openTileDialog(tile, groupId, prefill) {
   dlg.showModal();
   $('#f-title').focus();
 
-  $('#dlg-cancel').onclick = () => dlg.close();
   dlg.onclose = () => {
     if (dlg.returnValue !== 'ok') return;
     const title = $('#f-title').value.trim();
@@ -615,7 +614,6 @@ function openGroupDialog(group) {
   dlg.showModal();
   $('#f-group-name').focus();
 
-  $('#dlg-group-cancel').onclick = () => dlg.close();
   $('#dlg-group-ok').onclick = () => { dlg.returnValue = 'ok'; dlg.close(); };
   dlg.onclose = () => {
     if (dlg.returnValue !== 'ok') return;
@@ -995,7 +993,6 @@ function openBackupDialog() {
   $('#dbx-status').textContent = '';
   dbxUpdateUi();
   dlg.showModal();
-  $('#dlg-backup-cancel').onclick = () => dlg.close();
   $('#dlg-backup-ok').onclick = async () => {
     dbxState.auto = $('#f-dbx-auto').checked;
     await chrome.storage.local.set({ dbxAuto: dbxState.auto });
@@ -1206,11 +1203,8 @@ async function init() {
   // dialog układu kafelków (pkt 7–8)
   const dlgLayout = $('#dlg-layout');
   const fCols = $('#f-cols'), fRows = $('#f-rows'), fPag = $('#f-paginate');
-  dlgLayout.addEventListener('click', (e) => {
-    if (e.target === dlgLayout) dlgLayout.close(); // klik w tło = anuluj
-  });
+  // zamknięcie: Esc/backdrop natywnie (closedby="any"), przyciski deklaratywnie (command/commandfor)
   dlgLayout.addEventListener('cancel', () => dlgLayout.close());
-  $('#dlg-layout-cancel').onclick = () => dlgLayout.close();
   $('#dlg-layout-ok').onclick = async () => {
     dlgLayout.close();
     state.layout = {

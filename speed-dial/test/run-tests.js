@@ -591,6 +591,40 @@ async function main() {
   await new Promise(r => setTimeout(r, 500));
   check('auto-thumb: edit does not trigger generation', await evalJs(`(window.__thumbWins || []).length === 0 && (window.__captures || []).length === 0 && thumbQueue.length === 0`) === true);
 
+  // 0.4.4 (MWG): Cancel deklaratywny (command/commandfor) + ochrona IME na Enter
+  const r0 = await evalJs(`(() => {
+    window.__TEST_NO_AUTO_THUMB = true;
+    state.groups = [{ id: 'ime', name: 'ImeTest', color: '', collapsed: false, tiles: [] }];
+    save = async () => {};
+    render();
+    const h2 = document.querySelector('.group h2');
+    h2.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    return h2.isContentEditable === true;
+  })()`);
+  check('0.4.4: dblclick włącza edycję nazwy grupy', r0 === true);
+  const imeStillEditing = await evalJs(`(() => {
+    const h2 = document.querySelector('.group h2');
+    // dispatchEvent zwraca false gdy handler wywoła preventDefault (= commit);
+    // IME Enter NIE może commitować → brak preventDefault
+    const notPrevented = h2.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, isComposing: true, cancelable: true }));
+    return notPrevented === true && h2.isContentEditable === true;
+  })()`);
+  check('0.4.4: Enter podczas kompozycji IME nie kończy edycji', imeStillEditing === true);
+  const imeDone = await evalJs(`(() => {
+    const h2 = document.querySelector('.group h2');
+    const prevented = !h2.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, isComposing: false, cancelable: true }));
+    if (!prevented) return 'enter-not-prevented';
+    h2.dispatchEvent(new FocusEvent('blur')); // headless: brak DOM focus → wymus commit jak po blur()
+    const fresh = document.querySelector('.group h2');
+    return (fresh && fresh.isContentEditable === false && state.groups[0].name === 'ImeTest');
+  })()`);
+  check('0.4.4: zwykły Enter nadal kończy edycję', imeDone === true);
+  await evalJs(`(() => { openTileDialog(null, 'ime'); })()`);
+  check('0.4.4: dialog otwarty przed testem Cancel', await evalJs(`document.querySelector('#dlg').open`) === true);
+  await evalJs(`(() => { document.querySelector('#dlg-cancel').click(); })()`);
+  await new Promise(r => setTimeout(r, 200));
+  check('0.4.4: Cancel zamyka dialog deklaratywnie (command=close)', await evalJs(`!document.querySelector('#dlg').open`) === true);
+
   const fails = results.filter(r => r.startsWith('FAIL')).length;
   console.log('\n' + results.filter(r => r.startsWith('FAIL') || r.includes('pkt1')).join('\n'));
   console.log(`\n${results.length - fails}/${results.length} passed`);
