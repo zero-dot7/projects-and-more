@@ -1,21 +1,29 @@
 {
   "manifest_version": 3,
   "name": "Group Speed Dial",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "description": "New tab page with grouped speed-dial tiles. Local only, no accounts, no tracking.",
-  "permissions": ["storage", "favicon", "unlimitedStorage", "tabs", "activeTab", "identity"],
-  "background": { "service_worker": "background.js" },
+  "permissions": [
+    "storage",
+    "favicon",
+    "unlimitedStorage",
+    "tabs",
+    "activeTab",
+    "identity"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
   "commands": {
     "quick-add-tile": {
-      "suggested_key": { "default": "Ctrl+Q" },
+      "suggested_key": {
+        "default": "Ctrl+Q"
+      },
       "description": "Quick add current page to Speed Dial"
     }
   },
   "host_permissions": [
-    "https://content.dropboxapi.com/*",
-    "https://api.dropboxapi.com/oauth2/token",
-    "https://*/*",
-    "http://*/*"
+    "<all_urls>"
   ],
   "chrome_url_overrides": {
     "newtab": "newtab.html"

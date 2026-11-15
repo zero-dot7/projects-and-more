@@ -146,20 +146,32 @@ async function makeThumb(tile, groupId) {
   // focused:true (Fix 1): tylko sfokusowane okno jest wiarygodnie malowane — koszt: capture
   // kradnie fokus, dlatego THUMB_CONCURRENCY=1; kaskada pozycji zostaje na wypadek >1 w locie.
   const n = thumbWinSeq++;
+  // Fix (0.4.5): Chrome odrzuca windows.create, gdy <50% okna leży na ekranie
+  // („Bounds must be at least 50% within visible screen space”) — na laptopach
+  // ze skalowaniem efektywny ekran bywa < 1280×800 i KAŻDY popup rzucał błąd.
+  // Clamp do dostępnego obszaru ekranu (newtab zna screen.* okna, na którym jest).
+  const availW = Math.max(320, (screen.availWidth || 1280) - 24);
+  const availH = Math.max(240, (screen.availHeight || 800) - 48);
+  const width = Math.min(1280, availW);
+  const height = Math.min(800, availH);
+  // Fix (0.4.5): race — listener onUpdated podpięty PO create gubił szybkie load-y
+  // (okno już „complete” → czekaliśmy pełne 20 s timeoutu). Otwieramy about:blank,
+  // podpinamy listener, dopiero potem nawigujemy na docelowy URL.
   const win = await chrome.windows.create({
-    url: tile.url,
+    url: 'about:blank',
     type: 'popup',
-    left: 48 * (n % 8),
-    top: 40 * (n % 5),
-    width: 1280,
-    height: 800,
+    left: Math.min(48 * (n % 8), availW - width),
+    top: Math.min(40 * (n % 5), availH - height),
+    width,
+    height,
     focused: true, // Fix 1: focused window for reliable captureVisibleTab
   });
   const tab = win.tabs?.[0];
   if (!tab?.id) { await chrome.windows.remove(win.id); throw new Error('no tab'); }
   try {
-    await chrome.tabs.update(tab.id, { active: true }); // captureVisibleTab łapie aktywne
-    await waitTabsComplete(tab.id, 20000); // onload z limitem 20 s
+    const loaded = waitTabsComplete(tab.id, 20000); // onload z limitem 20 s (listener PRZED nawigacją)
+    await chrome.tabs.update(tab.id, { url: tile.url, active: true }); // captureVisibleTab łapie aktywne
+    await loaded;
     // pkt retry (todo): captureVisibleTab potrafi zawieść, gdy okno nie jest jeszcze
     // wymalowane — 3 próby z narastającym opóźnieniem zamiast trwałej flagi błędu.
     let dataUrl;

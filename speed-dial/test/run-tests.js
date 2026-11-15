@@ -23,6 +23,7 @@ function cdp(ws, id, method, params = {}) {
 async function main() {
   const chrome = spawn('chromium', [
     '--headless=new', '--no-sandbox', '--disable-gpu',
+    '--window-size=1400,900', // 0.4.5: realny ekran — clamp bounds ma margines na kaskadę (przy 800×600 clamp zasłania ją słusznie)
     `--remote-debugging-port=${PORT}`, 'about:blank',
   ], { stdio: 'ignore' });
   await new Promise(r => setTimeout(r, 2000));
@@ -41,6 +42,7 @@ async function main() {
   const evalJs = async (expr) => (await cdp(ws, idc++, 'Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true })).result.value;
 
   await cdp(ws, idc++, 'Page.enable');
+  await cdp(ws, idc++, 'Emulation.setDeviceMetricsOverride', { width: 1400, height: 900, deviceScaleFactor: 1, mobile: false, screenWidth: 1400, screenHeight: 900 }); // 0.4.5: realny ekran (headless ma domyślnie 800×600 i clamp słusznie zbija kaskadę do 0,0)
   await cdp(ws, idc++, 'Page.navigate', { url: URL });
   await new Promise(r => setTimeout(r, 1500));
 
@@ -424,6 +426,10 @@ async function main() {
   // --- todo_speeddial: ikona sync zamiast 📷, kaskada popupów, retry capture, spójny licznik ---
   check('todo: ikona sync w gen-thumb (bez 📷)', await evalJs(`(() => { const b = document.querySelector('.gen-thumb'); return b && !!b.querySelector('svg') && !b.textContent.includes('📷'); })()`) === true);
   check('todo: kaskada pozycji popupów (różne left/top)', await evalJs(`(() => { const w = window.__thumbWins || []; if (w.length < 2) return false; const pos = new Set(w.map(x => x.left + ',' + x.top)); return pos.size >= Math.min(w.length, 4); })()`) === true);
+  // 0.4.5: chrome.windows.create rzuca, gdy <50% okna na ekranie — bounds muszą być clamped
+  check('0.4.5: popup bounds clamped do ekranu', await evalJs(`(window.__thumbWins || []).every(w => w.width <= Math.min(1280, screen.availWidth - 24) && w.height <= Math.min(800, screen.availHeight - 48) && w.left >= 0 && w.top >= 0 && w.left + w.width <= screen.availWidth && w.top + w.height <= screen.availHeight)`) === true);
+  // 0.4.5: race-fix — okno tworzone na about:blank, nawigacja dopiero po podpięciu listenera
+  check('0.4.5: popup startuje na about:blank', await evalJs(`(window.__thumbWins || []).every(w => w.url === 'about:blank')`) === true);
   // retry: 2 pierwsze capture zawodzą, 3. ma odpuścić miniaturę
   await evalJs(`(() => { window.__thumbWins = []; window.__captures = []; window.__thumbRemoved = []; window.__captureFail = 2; document.querySelector('.tile .gen-thumb').click(); return true; })()`);
   await new Promise(r => setTimeout(r, 9000));
