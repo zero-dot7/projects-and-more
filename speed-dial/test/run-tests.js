@@ -39,7 +39,11 @@ async function main() {
   await new Promise(r => ws.on('open', r));
 
   let idc = 1;
-  const evalJs = async (expr) => (await cdp(ws, idc++, 'Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true })).result.value;
+  const evalJs = async (expr) => {
+    const r = await cdp(ws, idc++, 'Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true });
+    if (r.exceptionDetails) console.log('EVAL ERROR:', (r.exceptionDetails.exception?.description || r.exceptionDetails.text).split('\n')[0], '| expr:', expr.slice(0, 80).replace(/\n/g, ' '));
+    return r.result.value;
+  };
 
   await cdp(ws, idc++, 'Page.enable');
   await cdp(ws, idc++, 'Emulation.setDeviceMetricsOverride', { width: 1400, height: 900, deviceScaleFactor: 1, mobile: false, screenWidth: 1400, screenHeight: 900 }); // 0.4.5: realny ekran (headless ma domyślnie 800×600 i clamp słusznie zbija kaskadę do 0,0)
@@ -630,6 +634,91 @@ async function main() {
   await evalJs(`(() => { document.querySelector('#dlg-cancel').click(); })()`);
   await new Promise(r => setTimeout(r, 200));
   check('0.4.4: Cancel zamyka dialog deklaratywnie (command=close)', await evalJs(`!document.querySelector('#dlg').open`) === true);
+
+  // ===== 0.4.6: pointer drag + 🔒 Lock tiles =====
+  const dragTo = async (fromSel, toXY, opts = {}) => {
+    // realny drag przez Input.dispatchMouseEvent: down → move (próg) → move (cel) → up
+    const from = await evalJs(`(() => { const el = document.querySelector(${JSON.stringify(fromSel)}); if (!el) return null;
+      const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+    if (!from) return 'no-from';
+    const mouse = (type, x, y) => cdp(ws, idc++, 'Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1 });
+    await mouse('mousePressed', from.x, from.y);
+    await mouse('mouseMoved', from.x + 4, from.y + 4); // < 6 px — bez dragu
+    await mouse('mouseMoved', from.x + 12, from.y + 12); // > 6 px — start
+    await mouse('mouseMoved', toXY.x, toXY.y);
+    if (opts.beforeUp) await opts.beforeUp();
+    await mouse('mouseReleased', toXY.x, toXY.y);
+    await new Promise(r => setTimeout(r, 250));
+    return 'ok';
+  };
+  const center = (sel) => evalJs(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); if (!el) return null;
+      const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+  const rightQuarter = (sel) => evalJs(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); if (!el) return null;
+      const r = el.getBoundingClientRect(); return { x: r.left + r.width * 3 / 4, y: r.top + r.height / 2 }; })()`);
+  const leftQuarter = (sel) => evalJs(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); if (!el) return null;
+      const r = el.getBoundingClientRect(); return { x: r.left + r.width / 4, y: r.top + r.height / 2 }; })()`);
+
+  await evalJs(`(() => { window.__TEST_NO_AUTO_THUMB = true; save = async () => {}; state.view.mode = 'all'; state.filter = '';
+    state.view.pages = {}; state.lockTiles = false; syncLockMenu();
+    state.groups = [
+      { id: 'dg1', name: 'DragA', color: '', collapsed: false, tiles: [
+        { id: 'da', title: 'D', url: '#da' }, { id: 'db', title: 'D', url: '#db' },
+        { id: 'dc', title: 'D', url: '#dc' }, { id: 'dd', title: 'D', url: '#dd' } ] },
+      { id: 'dg2', name: 'DragB', color: '', collapsed: false, tiles: [
+        { id: 'de', title: 'D', url: '#de' }, { id: 'df', title: 'D', url: '#df' } ] },
+    ]; document.querySelectorAll('dialog[open]').forEach(d => d.close()); render(); })()`);
+  await new Promise(r => setTimeout(r, 200));
+  check('0.4.6 drag: brak otwartych dialogów przed dragiem', await evalJs(`document.querySelector('dialog[open]') === null`) === true);
+  const order = () => evalJs(`state.groups.find(g => g.id === 'dg1').tiles.map(t => t.id).join('')`);
+  const order2 = () => evalJs(`state.groups.find(g => g.id === 'dg2').tiles.map(t => t.id).join('')`);
+
+  // T1: klik bez ruchu (pusty down/up) — brak dragu, układ bez zmian
+  const c0 = await center('.group[data-id="dg1"] .tile[data-id="db"]');
+  await cdp(ws, idc++, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: c0.x, y: c0.y, button: 'left', buttons: 1, clickCount: 1 });
+  await cdp(ws, idc++, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: c0.x, y: c0.y, button: 'left', buttons: 0, clickCount: 1 });
+  await new Promise(r => setTimeout(r, 200));
+  check('0.4.6 drag: klik bez ruchu nie zmienia układu', await order() === 'dadbdcdd');
+  check('0.4.6 drag: klik bez ruchu nie tworzy ghosta', await evalJs(`document.querySelector('.tile-ghost') === null`) === true);
+
+  // T2: drag A na prawą połowę D → A za D (koniec grupy)
+  let ghostSeenInDrag = false;
+  await dragTo('.group[data-id="dg1"] .tile[data-id="da"]', await rightQuarter('.group[data-id="dg1"] .tile[data-id="dd"]'), {
+    beforeUp: async () => { ghostSeenInDrag = await evalJs(`!!document.querySelector('.tile-ghost')`); },
+  });
+  check('0.4.6 drag: ghost widoczny w trakcie dragu', ghostSeenInDrag === true);
+  check('0.4.6 drag: A przeciągnięty za D', await order() === 'dbdcddda');
+  // T3: drag D (teraz 3.) przed B
+  await dragTo('.group[data-id="dg1"] .tile[data-id="dd"]', await leftQuarter('.group[data-id="dg1"] .tile[data-id="db"]'), {});
+  check('0.4.6 drag: D przeciągnięty przed B', await order() === 'dddbdcda');
+
+  // T4: cross-group — C na koniec DragB
+  await dragTo('.group[data-id="dg1"] .tile[data-id="dc"]', await leftQuarter('.group[data-id="dg2"] .tile[data-id="df"]'), {});
+  check('0.4.6 drag: C przeniesiony do DragB', await order2() === 'dedcdf' && await order() === 'dddbda');
+
+  // T5: drop na pusty obszar grupy DragB → koniec
+  const emptyArea = await evalJs(`(() => { const r = document.querySelector('.group[data-id="dg2"] .tiles').getBoundingClientRect(); return { x: r.right - 10, y: r.bottom - 10 }; })()`);
+  await dragTo('.group[data-id="dg1"] .tile[data-id="db"]', emptyArea, {});
+  check('0.4.6 drag: drop na puste pole grupy = koniec listy', await order2() === 'dedcdfdb' && await order() === 'ddda');
+
+  // T6: ghost posprzątany po dropie
+  check('0.4.6 drag: ghost usunięty po dropie', await evalJs(`document.querySelector('.tile-ghost') === null && !document.body.classList.contains('dragging-tile')`) === true);
+
+  // T7: LOCK ON — pointerdown ignorowany, układ nietknięty; persistencja w storage
+  await evalJs(`(() => { toggleLockTiles(); })()`);
+  check('0.4.6 lock: menu label ON', (await evalJs(`document.querySelector('#lock-label').textContent`)).includes('ON'));
+  check('0.4.6 lock: body.tiles-locked', await evalJs(`document.body.classList.contains('tiles-locked')`) === true);
+  await dragTo('.group[data-id="dg1"] .tile[data-id="dd"]', await leftQuarter('.group[data-id="dg2"] .tile[data-id="de"]'), {});
+  check('0.4.6 lock: drag zablokowany przy LOCK ON', await order() === 'ddda' && await order2() === 'dedcdfdb');
+  check('0.4.6 lock: brak ghosta przy LOCK ON', await evalJs(`document.querySelector('.tile-ghost') === null`) === true);
+  check('0.4.6 lock: zapisany w storage', await evalJs(`window.__store.lockTiles === true`) === true);
+  // LOCK OFF — drag wraca
+  await evalJs(`(() => { toggleLockTiles(); })()`);
+  check('0.4.6 lock: menu label OFF', (await evalJs(`document.querySelector('#lock-label').textContent`)).includes('OFF'));
+  await dragTo('.group[data-id="dg1"] .tile[data-id="dd"]', await leftQuarter('.group[data-id="dg2"] .tile[data-id="de"]'), {});
+  check('0.4.6 lock: drag działa po LOCK OFF', await order() === 'da' && await order2() === 'dddedcdfdb');
+  check('0.4.6 lock: pozycja w menu — bezpośrednio pod Layout', await evalJs(`(() => {
+    const btns = [...document.querySelectorAll('#settings-menu button')].map(b => b.dataset.act);
+    return btns.indexOf('lock') === btns.indexOf('layout') + 1; })()`) === true);
 
   const fails = results.filter(r => r.startsWith('FAIL')).length;
   console.log('\n' + results.filter(r => r.startsWith('FAIL') || r.includes('pkt1')).join('\n'));

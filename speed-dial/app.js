@@ -23,6 +23,7 @@ const state = {
   filter: '',
   view: { mode: 'all', activeId: null, pages: {} },
   layout: { ...LAYOUT_DEFAULTS },
+  lockTiles: false, // 🔒 LOCK ON: brak przestawiania kafelków (ochrona przed bałaganem / przypadkowym usunięciem)
 };
 const uid = () => (crypto.randomUUID ? crypto.randomUUID().slice(0, 8) : Math.random().toString(36).slice(2, 10));
 const $ = (s) => document.querySelector(s);
@@ -34,7 +35,7 @@ const tplTile = $('#tpl-tile');
 /* ---------- storage ---------- */
 
 async function load() {
-  const data = await chrome.storage.local.get(['groups', 'viewMode', 'layout', 'theme']);
+  const data = await chrome.storage.local.get(['groups', 'viewMode', 'layout', 'theme', 'lockTiles']);
   state.groups = Array.isArray(data.groups) && data.groups.length
     ? data.groups
     : structuredClone(DEFAULTS.groups);
@@ -51,6 +52,7 @@ async function load() {
     };
   }
   state.theme = data.theme === 'day' ? 'day' : 'night';
+  state.lockTiles = data.lockTiles === true;
   applyTheme();
 }
 
@@ -61,6 +63,10 @@ function clampInt(v, min, max, dflt) {
 
 async function saveLayout() {
   await chrome.storage.local.set({ layout: state.layout });
+}
+
+async function saveLock() {
+  await chrome.storage.local.set({ lockTiles: state.lockTiles });
 }
 
 async function save() {
@@ -433,8 +439,6 @@ function renderGroup(g) {
   for (const t of visible) tilesEl.appendChild(renderTile(t, g));
   if (doPaginate) tilesEl.appendChild(renderPageBar(g, page, Math.ceil(g.tiles.length / perPage)));
 
-  // group header as drag target for moving whole groups? — keep simple: tile drag only
-  enableGroupDrop(tilesEl, g);
   return el;
 }
 
@@ -494,74 +498,153 @@ function renderTile(t, g) {
     save(); render();
   };
 
-  // drag: move tile — todo fix: draggable dopiero po przytrzymaniu (300 ms).
-  // Wcześniej kafelek był draggable zawsze, więc lekki ruch myszy przy kliknięciu odpalał
-  // dragstart, a upuszczenie na tło grupy przenosiło kafelek na koniec listy ("przeskakiwanie").
-  let holdTimer = null;
-  const disarmDrag = () => { clearTimeout(holdTimer); a.draggable = false; a.classList.remove('drag-armed'); };
-  a.addEventListener('pointerdown', () => {
-    disarmDrag();
-    holdTimer = setTimeout(() => { a.draggable = true; a.classList.add('drag-armed'); }, 300);
+  // --- drag: własny mechanizm pointer-based (0.4.6, todo) ---
+  // Dawniej natywny HTML5 DnD z hold 300 ms: drop tylko „przed" kafelkiem, bez podglądu,
+  // trudno było trafić pozycję. Teraz: chwyt po ruchu myszy (> 6 px), pływający ghost
+  // kafelka pod kursorem, linia wstawienia + kafelki rozsuwają się na żywo.
+  // Czysty klik (bez ruchu) = normalna nawigacja. Przy LOCK ON — brak dragu.
+  let suppressClick = false; // po dragu nadchodzi click — nie może nawigować
+  a.addEventListener('click', (e) => { if (suppressClick) { e.preventDefault(); suppressClick = false; } });
+  a.addEventListener('pointerdown', (e) => {
+    if (state.lockTiles || e.button !== 0 || e.isPrimary === false) return;
+    if (e.target.closest('.tile-actions')) return; // przyciski akcji nie startują dragu
+    a.setPointerCapture?.(e.pointerId); // wygodne na dotyku; mouse-up łapiemy na window
+    const startX = e.clientX, startY = e.clientY;
+    let drag = null;
+    const onMove = (ev) => {
+      if (!drag) {
+        const dx = ev.clientX - startX, dy = ev.clientY - startY;
+        if (dx * dx + dy * dy < DRAG_THRESHOLD * DRAG_THRESHOLD) return; // poniżej = klik
+        drag = startDrag(a, t, g, ev);
+        if (!drag) return;
+        suppressClick = true;
+      }
+      drag.move(ev);
+    };
+    const onUp = (ev) => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      if (drag) { drag.end(); ev.preventDefault(); }
+    };
+    // pointerup na window: w headless/CDP pointerup nie trafia do elementu z capture
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   });
-  a.addEventListener('pointerup', disarmDrag);
-  a.addEventListener('pointerleave', disarmDrag);
-  a.addEventListener('pointercancel', disarmDrag);
-
-  a.addEventListener('dragstart', (e) => {
-    e.dataTransfer.setData('application/x-dial', JSON.stringify({ tileId: t.id, fromGroup: g.id }));
-    e.dataTransfer.effectAllowed = 'move';
-    a.classList.add('dragging');
-  });
-  a.addEventListener('dragend', () => { a.classList.remove('dragging'); disarmDrag(); });
-
-  // drop before this tile
-  a.addEventListener('dragover', (e) => {
-    if (e.dataTransfer.types.includes('application/x-dial')) {
-      e.preventDefault();
-      a.classList.add('drag-over');
-    }
-  });
-  a.addEventListener('dragleave', () => a.classList.remove('drag-over'));
-  a.addEventListener('drop', (e) => {
-    e.preventDefault();
-    a.classList.remove('drag-over');
-    const payload = dragPayload(e);
-    if (!payload) return;
-    moveTile(payload, g.id, t.id);
-  });
+  a.addEventListener('dragstart', (e) => e.preventDefault()); // wyłącz natywny DnD linku/obrazków
 
   return a;
 }
 
-function dragPayload(e) {
-  try { return JSON.parse(e.dataTransfer.getData('application/x-dial')); }
-  catch { return null; }
+
+/* ---------- pointer drag (0.4.6) ---------- */
+
+const DRAG_THRESHOLD = 6; // px ruchu, po którym klik staje się dragiem
+
+// Pozycja kursora → cel upuszczenia. Zwraca { groupId, index, el } albo null.
+// index = pozycja w g.tiles, na którą wyląduje kafelek (przed kafelkiem pod kursorem,
+// gdy kursor jest w lewej połowie, albo za nim — w prawej). Pusty obszar grupy = koniec.
+function hitTest(x, y) {
+  for (const el of document.querySelectorAll('.tiles')) {
+    const r = el.getBoundingClientRect();
+    if (x < r.left || x > r.right || y < r.top || y > r.bottom) continue;
+    const section = el.closest('.group');
+    const g = state.groups.find(gr => gr.id === section.dataset.id);
+    if (!g) return null;
+    // paginacja: widoczne kafelki to wycinek g.tiles — indeks liczony względem pełnej listy
+    const perPage = state.layout.cols * state.layout.rows;
+    const page = state.layout.paginate && g.tiles.length > perPage
+      ? clampInt(state.view.pages[g.id] ?? 0, 0, Math.max(0, Math.ceil(g.tiles.length / perPage) - 1), 0)
+      : 0;
+    const offset = page * perPage;
+    const tiles = [...el.querySelectorAll('.tile:not(.tile-ghost)')];
+    for (const t of tiles) {
+      const tr = t.getBoundingClientRect();
+      if (y < tr.top || y > tr.bottom || x < tr.left || x > tr.right) continue;
+      const midX = tr.left + tr.width / 2;
+      const before = x < midX;
+      const ti = g.tiles.findIndex(k => k.id === t.dataset.id);
+      if (ti === -1) continue;
+      return { groupId: g.id, index: ti + (before ? 0 : 1), el: t, before };
+    }
+    return { groupId: g.id, index: Math.min(g.tiles.length, offset + tiles.length), el: null, before: false };
+  }
+  return null;
 }
 
-function moveTile({ tileId, fromGroup }, toGroupId, beforeTileId) {
+function startDrag(el, tile, from, ev) {
+  const r = el.getBoundingClientRect();
+  const gcs = getComputedStyle(el);
+  const ghost = el.cloneNode(true);
+  ghost.className = 'tile tile-ghost';
+  for (const k of ['width', 'height', 'padding', 'font', 'fontSize', 'fontFamily', 'fontWeight', 'lineHeight', 'background', 'color', 'borderRadius', 'border']) {
+    ghost.style[k] = gcs[k];
+  }
+  ghost.style.position = 'fixed';
+  ghost.style.margin = '0';
+  ghost.style.transform = 'scale(1.04)';
+  ghost.style.pointerEvents = 'none';
+  ghost.style.zIndex = '9999';
+  ghost.style.boxShadow = '0 16px 40px rgba(0,0,0,.55)';
+  ghost.querySelector('.tile-actions')?.remove();
+  document.body.appendChild(ghost);
+  el.classList.add('drag-source');
+  document.body.classList.add('dragging-tile');
+  document.body.style.userSelect = 'none';
+
+  const ctx = {
+    tile, from, ghost, el,
+    ox: ev.clientX - r.left, // punkt chwytu względem kafelka
+    oy: ev.clientY - r.top,
+    over: null,
+    move(e2) {
+      ghost.style.left = (e2.clientX - ctx.ox) + 'px';
+      ghost.style.top = (e2.clientY - ctx.oy) + 'px';
+      const hit = hitTest(e2.clientX, e2.clientY);
+      const key = hit ? hit.groupId + ':' + hit.index : null;
+      const prevKey = ctx.over ? ctx.over.groupId + ':' + ctx.over.index : null;
+      ctx.over = hit;
+      if (key !== prevKey) applyDropHint(hit);
+    },
+    end() {
+      ghost.remove();
+      el.classList.remove('drag-source');
+      document.body.classList.remove('dragging-tile');
+      document.body.style.userSelect = '';
+      applyDropHint(null);
+      const over = ctx.over;
+      if (!over) return;
+      moveTile({ tileId: tile.id, fromGroup: from.id }, over.groupId, over.index);
+    },
+  };
+  ctx.move(ev);
+  return ctx;
+}
+
+// Podgląd miejsca upuszczenia: klasa .drop-before/.drop-after na kafelku pod kursorem.
+function applyDropHint(hit) {
+  for (const el of document.querySelectorAll('.tile.drop-before, .tile.drop-after')) {
+    el.classList.remove('drop-before', 'drop-after');
+  }
+  if (!hit || !hit.el) return;
+  hit.el.classList.add(hit.before ? 'drop-before' : 'drop-after');
+}
+
+function moveTile({ tileId, fromGroup }, toGroupId, toIndex) {
   const from = state.groups.find(g => g.id === fromGroup);
   const to = state.groups.find(g => g.id === toGroupId);
   if (!from || !to) return;
   const idx = from.tiles.findIndex(t => t.id === tileId);
   if (idx === -1) return;
   const [tile] = from.tiles.splice(idx, 1);
-  // pos liczony PO usunięciu — dla tej samej grupy jest już poprawny, bez korekty
-  let pos = to.tiles.findIndex(t => t.id === beforeTileId);
-  if (pos === -1) pos = to.tiles.length;
+  // index liczony względem listy PRZED usunięciem; dla tej samej grupy, gdy cel leży
+  // za źródłem, po usunięciu wszystko przesuwa się o 1 w dół
+  let pos = toIndex;
+  if (from === to && pos > idx) pos -= 1;
+  pos = Math.max(0, Math.min(pos, to.tiles.length));
   to.tiles.splice(pos, 0, tile);
   save(); render();
-}
-
-function enableGroupDrop(tilesEl, g) {
-  tilesEl.addEventListener('dragover', (e) => {
-    if (e.dataTransfer.types.includes('application/x-dial')) e.preventDefault();
-  });
-  tilesEl.addEventListener('drop', (e) => {
-    if (e.target !== tilesEl) return; // tile-level drop handled on tiles
-    e.preventDefault();
-    const payload = dragPayload(e);
-    if (payload) moveTile(payload, g.id, null);
-  });
 }
 
 /* ---------- dialogs ---------- */
@@ -1210,7 +1293,9 @@ async function init() {
       fPag.checked = state.layout.paginate;
       dlgLayout.showModal();
     }
+    if (act === 'lock') toggleLockTiles();
   };
+  syncLockMenu();
 
   // dialog układu kafelków (pkt 7–8)
   const dlgLayout = $('#dlg-layout');
@@ -1234,6 +1319,24 @@ async function init() {
     if (e.target.files[0]) importJson(e.target.files[0]);
     e.target.value = '';
   };
+}
+
+/* ---------- 🔒 Lock tiles (0.4.6, todo) ---------- */
+// LOCK ON: kafelków nie da się przestawiać — chroni układ przed bałaganem
+// (przypadkowe przeciągnięcie = „usunięcie" kafelka z jego miejsca).
+
+function toggleLockTiles() {
+  state.lockTiles = !state.lockTiles;
+  saveLock();
+  syncLockMenu();
+  toast(state.lockTiles ? '🔒 Tiles locked' : '🔓 Tiles unlocked');
+}
+
+function syncLockMenu() {
+  const b = document.querySelector('#settings-menu [data-act="lock"]');
+  if (!b) return;
+  b.textContent = (state.lockTiles ? '🔒 Lock tiles: ON' : '🔓 Lock tiles: OFF');
+  document.body.classList.toggle('tiles-locked', state.lockTiles);
 }
 
 document.addEventListener('DOMContentLoaded', init);
