@@ -720,6 +720,100 @@ async function main() {
     const btns = [...document.querySelectorAll('#settings-menu button')].map(b => b.dataset.act);
     return btns.indexOf('lock') === btns.indexOf('layout') + 1; })()`) === true);
 
+  // --- 0.5.1: nazwy zakładek ZAWSZE w całości (wąskie okno → zawijanie wierszy zamiast wielokropka) ---
+  // Scenariusz usera (screenshot2): 20 grup, węższe okno → karty się ściskały (flex-shrink + min-width:0)
+  // i etykiety dostawały „..”. Po fixie: karta nie kurczy się, pasek zawija do kolejnych wierszy,
+  // żadna karta nie wchodzi pod przycisk „+”, brak poziomego scrolla.
+  await evalJs(`(() => { document.querySelectorAll('dialog[open]').forEach(d => d.close()); })()`);
+  const TAB_NAMES = ['Tools', 'SocialMedia', 'Filmy', 'IT/Nauka', 'Lifestyle', 'Hobby', 'Projekty', 'Blogi', 'FIN', 'Vinyl',
+    'Biohacking/Dieta', 'Peptides', 'Szopink', 'DevOps', 'AI', 'Wyszukiwarki', 'IN', 'EDA', 'INNE', 'DEV'];
+  const setTabGroups = () => evalJs(`(() => {
+    save = async () => {};
+    state.groups = ${JSON.stringify(TAB_NAMES)}.map((n, i) => ({ id: 'tg' + i, name: n, color: '#46a758', open: true, tiles: [{ id: 'tt' + i, title: 'T', url: '#t' + i }] }));
+    state.view.mode = 'tabs'; state.view.activeId = 'tg15'; state.filter = ''; state.layout.paginate = false;
+    applyViewMode(); render();
+  })()`);
+  const setViewport = (w, h) => cdp(ws, idc++, 'Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile: false, screenWidth: w, screenHeight: h });
+  const tabMetrics = () => evalJs(`(() => {
+    const labels = [...document.querySelectorAll('.tab .tab-label')];
+    const bar = document.querySelector('.tab-bar');
+    const plus = document.querySelector('#btn-new-group').getBoundingClientRect();
+    const tabs = [...document.querySelectorAll('.tab')].map(t => t.getBoundingClientRect());
+    return JSON.stringify({
+      n: labels.length,
+      clipped: labels.filter(l => l.scrollWidth > l.clientWidth + 1).length,
+      barOverflow: bar.scrollWidth > bar.clientWidth + 1,
+      pageOverflow: document.documentElement.scrollWidth > innerWidth + 1,
+      inside: tabs.length > 0 && tabs.every(r => r.left >= 0 && r.right <= innerWidth && r.right <= plus.left && r.width > 0),
+      rows: new Set(tabs.map(r => Math.round(r.top / 10))).size,
+      widths: tabs.map(r => Math.round(r.width)),
+    });
+  })()`).then(JSON.parse);
+  const waitLayout = () => new Promise(r => setTimeout(r, 250));
+
+  // A. bardzo szerokie okno: 20 kart w jednej linii, nic ucięte (PUŁAPKA: fonty headless są szersze
+  //    niż w Brave usera — 20 kart zajmuje ~2500 px, więc „szeroko” = 2800 px, nie 1400)
+  await setTabGroups();
+  await setViewport(2800, 900);
+  await waitLayout();
+  const wide = await tabMetrics();
+  check('0.5.1 tabs: szerokie okno — 20 kart', wide.n === 20);
+  check('0.5.1 tabs: szerokie okno — 1 wiersz', wide.rows === 1);
+  check('0.5.1 tabs: szerokie okno — zero uciętych nazw', wide.clipped === 0);
+  check('0.5.1 tabs: szerokie okno — brak przepełnienia paska', wide.barOverflow === false);
+
+  // B. standardowe/węższe okno (scenariusz ze screenshot2: suma kart > szerokość): nazwy w całości,
+  //    karty zawinięte do kolejnych wierszy, każda karta ma tę samą szerokość co na szerokim oknie
+  await setViewport(1400, 900);
+  await waitLayout();
+  const mid = await tabMetrics();
+  check('0.5.1 tabs: 1400 px — zero uciętych nazw', mid.clipped === 0);
+  check('0.5.1 tabs: 1400 px — pasek zawija do >1 wiersza', mid.rows > 1);
+  check('0.5.1 tabs: 1400 px — brak poziomego scrolla paska', mid.barOverflow === false);
+  check('0.5.1 tabs: 1400 px — karty w kadrze i poza strefą „+”', mid.inside === true);
+
+  await setViewport(1000, 700);
+  await waitLayout();
+  const narrow = await tabMetrics();
+  check('0.5.1 tabs: wąskie okno — wszystkie 20 kart wyrenderowane', narrow.n === 20);
+  check('0.5.1 tabs: wąskie okno — zero uciętych nazw', narrow.clipped === 0);
+  check('0.5.1 tabs: wąskie okno — pasek zawija do >1 wiersza', narrow.rows > mid.rows);
+  check('0.5.1 tabs: wąskie okno — karty nie ściśnięte (szerokości jak na szerokim)', JSON.stringify(narrow.widths) === JSON.stringify(wide.widths));
+  check('0.5.1 tabs: wąskie okno — brak poziomego scrolla paska', narrow.barOverflow === false);
+  check('0.5.1 tabs: wąskie okno — brak poziomego scrolla strony', narrow.pageOverflow === false);
+  check('0.5.1 tabs: wąskie okno — karty w kadrze i poza strefą „+”', narrow.inside === true);
+
+  // B2. wybór każdej karty po kolei w wąskim oknie — nazwy dalej w całości, aktywna grupa na planszy
+  let perTabOk = true;
+  for (let i = 0; i < TAB_NAMES.length; i++) {
+    await evalJs(`(() => { const tb = document.querySelectorAll('.tab')[${i}]; tb.click(); })()`);
+    await waitLayout();
+    const m = await tabMetrics();
+    const shown = await evalJs(`document.querySelectorAll('.group').length`);
+    const act = await evalJs(`(document.querySelector('.tab.active .tab-label') || {}).textContent`);
+    if (!(m.clipped === 0 && m.inside && shown === 1 && act === TAB_NAMES[i])) perTabOk = false;
+  }
+  check('0.5.1 tabs: wybór każdej z 20 kart w wąskim oknie — nazwy całe, karty w kadrze', perTabOk === true);
+
+  // C. bardzo wąskie okno (telefon jak szerokość): nadal bez ucięć
+  await setViewport(420, 700);
+  await waitLayout();
+  const tiny = await tabMetrics();
+  check('0.5.1 tabs: 420 px — zero uciętych nazw', tiny.clipped === 0);
+  check('0.5.1 tabs: 420 px — karty w kadrze, bez scrolla', tiny.inside === true && tiny.barOverflow === false && tiny.pageOverflow === false);
+
+  // D. bardzo długa nazwa grupy (szersza niż pasek) — zawija się w kartie zamiast „..”
+  await evalJs(`(() => { const g = state.groups.find(x => x.id === 'tg0'); g.name = 'Bardzo długa nazwa grupy która nie zmieści się w jednym wierszu paska zakładek'; render(); })()`);
+  await waitLayout();
+  const long = await tabMetrics();
+  check('0.5.1 tabs: długa nazwa — cała widoczna (zawija się, bez wielokropka)', long.clipped === 0);
+  check('0.5.1 tabs: długa nazwa — karta nie wychodzi poza pasek/ekran', long.inside === true && long.barOverflow === false && long.pageOverflow === false);
+  const fullText = await evalJs(`document.querySelector('.tab .tab-label').textContent`);
+  check('0.5.1 tabs: długa nazwa — pełny tekst w karcie', fullText.length > 60);
+
+  // powrót do standardowego viewportu harnessu (kaskada popupów liczy na screen 1400×900)
+  await setViewport(1400, 900);
+
   const fails = results.filter(r => r.startsWith('FAIL')).length;
   console.log('\n' + results.filter(r => r.startsWith('FAIL') || r.includes('pkt1')).join('\n'));
   console.log(`\n${results.length - fails}/${results.length} passed`);

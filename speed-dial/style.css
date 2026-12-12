@@ -382,11 +382,15 @@ code { background: var(--panel-2); border-radius: 4px; padding: 1px 5px; }
 .tab-bar {
   display: flex;
   align-items: center;
-  flex-wrap: nowrap; /* pkt 31: zawsze jedna linia (było wrap → różnie wg IMG11/IMG12) */
-  gap: 6px;
-  padding: 0;
-  margin-bottom: 4px; /* pkt 56: mniejszy odstęp zakładek↔kafelki (było 12px) */
-  overflow-x: auto;
+  /* 0.5.1: zawijanie zamiast jednoliniowego ściskania. Przy nowrap karty (flex-shrink:1 +
+     min-width:0) kurczyły się, gdy suma szerokości przekraczała okno → nazwy z „..” (screenshot2),
+     a overflow-x:auto nigdy nie następował, bo nic nie przepełniało paska.
+     Teraz: karta ma swoją naturalną szerokość (flex:none), pasek łamie wiersz, gdy się nie mieści. */
+  flex-wrap: wrap;
+  gap: 2px 6px; /* 0.5.1: row-gap 2 px między zawiniętymi wierszami */
+  padding: 0 52px 0 0; /* 0.5.1: strefa stałego „+” w prawym górnym rogu — karty nie wchodzą pod niego */
+  margin-bottom: 4px; /* pkt 56: mniejszy odstęp zakładki↔kafelki (było 12px) */
+  overflow-x: auto; /* tylko defensywnie (pojedyncza karta szersza niż pasek) */
   scrollbar-width: thin;
 }
 .tab-bar[hidden] { display: none; }
@@ -395,8 +399,9 @@ code { background: var(--panel-2); border-radius: 4px; padding: 1px 5px; }
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  flex: none; /* 0.5.1: naturalna szerokość, bez ściskania (to ono dawało „..” na nazwach) */
   min-width: 0; /* pkt 32: szerokość wg zawartości (było 120px → puste ramki przy AI/IN/FIN) */
-  max-width: 300px; /* pkt 32: więcej miejsca na długie nazwy (było 230px → ucinanie) */
+  max-width: 100%; /* 0.5.1: bez limitu 300px (ucinał nazwy); 100% = nazwa dłuższa niż pasek zawija się w karcie */
   padding: 7px 14px;
   background: transparent;
   border: 1px solid transparent;
@@ -424,10 +429,11 @@ code { background: var(--panel-2); border-radius: 4px; padding: 1px 5px; }
   background: var(--gcolor, var(--accent));
 }
 .tab .tab-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  min-width: 0;
+  /* 0.5.1: nazwa zawsze w całości — łamie się tylko, gdy jest dłuższa niż cały pasek */
+  overflow-wrap: anywhere;
 }
+.tab.active { align-items: flex-start; } /* 0.5.1: pasek koloru i licznik przy pierwszej linii wieloliniowej nazwy */
 .tab .tab-count {
   flex: none;
   font-size: 11px;
